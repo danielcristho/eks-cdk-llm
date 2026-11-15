@@ -3,7 +3,7 @@
 Four independent AWS CDK (Python) apps for serving and training LLMs on EKS, one
 per blog post. No shared code between them; treat each as its own project root.
 
-See also: [code_style.md](code_style.md), [commits.md](commits.md).
+See also: [code_style.md](code_style.md), [commits.md](commits.md), [pipeline.md](pipeline.md).
 
 ## Projects
 
