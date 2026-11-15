@@ -31,7 +31,7 @@ spec:
           _script_sha: {{ .Values.scriptSha | quote }}
         deployments:
           - name: VLLMDeployment
-            max_ongoing_requests: 5
+            max_ongoing_requests: 8
             autoscaling_config:
               # static stability: one warm replica per AZ, a new GPU replica needs ~8 min to serve
               min_replicas: 2
