@@ -45,11 +45,11 @@ NOTIFICATIONS = {
     },
     "templates": {
         "template.app-synced": DISCORD_TEMPLATE.format(
-            text="🔄 {{.app.metadata.name}} synced to {{.app.status.sync.revision}}"),
+            text="[synced] {{.app.metadata.name}} synced to {{.app.status.sync.revision}}"),
         "template.app-healthy": DISCORD_TEMPLATE.format(
-            text="✅ {{.app.metadata.name}} is healthy: {{.app.status.health.message}}"),
+            text="[healthy] {{.app.metadata.name}} is healthy: {{.app.status.health.message}}"),
         "template.app-out-of-sync": DISCORD_TEMPLATE.format(
-            text="⚠️ {{.app.metadata.name}} is out of sync with Git"),
+            text="[out of sync] {{.app.metadata.name}} is out of sync with Git"),
     },
     "triggers": {
         "trigger.on-synced": "- when: app.status.operationState != nil and app.status.operationState.phase in ['Succeeded']\n"
