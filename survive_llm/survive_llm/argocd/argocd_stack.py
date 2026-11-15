@@ -4,7 +4,6 @@ from aws_cdk import Stack, CfnOutput, aws_eks as eks
 from constructs import Construct
 
 
-# chart value -> .env key; modelPrefix stays in Git (manifests/vllm/values.yaml)
 CHART_ENV = {
     "rayVersion": "RAY_VERSION",
     "vllmVersion": "VLLM_VERSION",
@@ -14,6 +13,50 @@ CHART_ENV = {
     "dtype": "DTYPE",
     "quantization": "QUANTIZATION",
     "maxModelLen": "MAX_MODEL_LEN",
+}
+
+RAYSERVICE_HEALTH = """
+hs = {}
+local pending = obj.status and obj.status.pendingServiceStatus and obj.status.pendingServiceStatus.rayClusterName
+if pending ~= nil and pending ~= "" then
+  hs.status = "Progressing"
+  hs.message = "new RayCluster " .. pending .. " is coming up"
+elseif obj.status and obj.status.serviceStatus == "Running" then
+  hs.status = "Healthy"
+  hs.message = "serving"
+else
+  hs.status = "Progressing"
+  hs.message = "waiting for the Serve app"
+end
+return hs
+"""
+
+"""Discord webhook template for Argo notifications."""
+DISCORD_TEMPLATE = """
+webhook:
+  discord:
+    method: POST
+    body: |
+      {{"content": "{text}"}}
+"""
+NOTIFICATIONS = {
+    "notifiers": {
+        "service.webhook.discord": "url: $discord-url\nheaders:\n- name: Content-Type\n  value: application/json\n",
+    },
+    "templates": {
+        "template.app-synced": DISCORD_TEMPLATE.format(
+            text="🔄 {{.app.metadata.name}} synced to {{.app.status.sync.revision}}"),
+        "template.app-healthy": DISCORD_TEMPLATE.format(
+            text="✅ {{.app.metadata.name}} is healthy: {{.app.status.health.message}}"),
+        "template.app-out-of-sync": DISCORD_TEMPLATE.format(
+            text="⚠️ {{.app.metadata.name}} is out of sync with Git"),
+    },
+    "triggers": {
+        "trigger.on-synced": "- when: app.status.operationState != nil and app.status.operationState.phase in ['Succeeded']\n"
+                             "  oncePer: app.status.operationState.syncResult.revision\n  send: [app-synced]\n",
+        "trigger.on-healthy": "- when: app.status.health.status == 'Healthy'\n  send: [app-healthy]\n",
+        "trigger.on-out-of-sync": "- when: app.status.sync.status == 'OutOfSync'\n  send: [app-out-of-sync]\n",
+    },
 }
 
 
@@ -43,19 +86,21 @@ class ArgocdStack(Stack):
             create_namespace=True,
             values={
                 "global": {"nodeSelector": {"role": "system"}},
-                # no SSO or notifications on a demo cluster
                 "dex": {"enabled": False},
-                "notifications": {"enabled": False},
+                "notifications": NOTIFICATIONS,
                 "configs": {
-                    # plain HTTP behind port-forward
                     "params": {"server.insecure": True},
                     # poll Git every 30s (default 120s + 60s jitter)
-                    "cm": {"timeout.reconciliation": "30s", "timeout.reconciliation.jitter": "0s"},
+                    "cm": {
+                        "timeout.reconciliation": "30s",
+                        "timeout.reconciliation.jitter": "0s",
+                        "resource.customizations.health.ray.io_RayService": RAYSERVICE_HEALTH,
+                    },
                 },
             },
         )
 
-        # the model version comes from Git; bucket, region and script hash from CDK
+        # the model version comes from Git commit, s3 bucket, region and script hash from CDK
         app = cluster.add_manifest(
             "VllmApplication",
             {
@@ -64,8 +109,11 @@ class ArgocdStack(Stack):
                 "metadata": {
                     "name": "vllm",
                     "namespace": "argocd",
-                    # cascade delete to the RayService so destroy doesn't strand GPU nodes
                     "finalizers": ["resources-finalizer.argocd.argoproj.io"],
+                    "annotations": {
+                        f"notifications.argoproj.io/subscribe.{t}.discord": ""
+                        for t in ("on-synced", "on-healthy", "on-out-of-sync")
+                    },
                 },
                 "spec": {
                     "project": "default",
