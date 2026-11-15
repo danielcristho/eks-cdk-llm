@@ -6,14 +6,16 @@ import time
 import urllib.request
 
 QUESTIONS = [
-    "Talk soal LLM on EKS jam berapa dan di ruangan mana?",
-    "Apa saja sesi setelah makan siang di Main Stage?",
-    "Apakah tiketnya bisa di-refund?",
-    "Siapa saja pembicara dari AWS?",
+    "CREATE TABLE employees (id INTEGER, name TEXT, department TEXT, salary INTEGER)\n\n"
+    "What is the average salary in the Sales department?",
+    "CREATE TABLE orders (id INTEGER, city TEXT, total REAL, status TEXT)\n\n"
+    "How many orders from Jakarta are still pending?",
+    "CREATE TABLE products (id INTEGER, name TEXT, category TEXT, price REAL)\n\n"
+    "List the names of products in the Books category cheaper than 20.",
+    "CREATE TABLE flights (id INTEGER, origin TEXT, destination TEXT, delay_minutes INTEGER)\n\n"
+    "Which destination has the highest total delay?",
     "Explain how Karpenter provisions GPU nodes, in 5 bullet points.",
-    "Write a short haiku about Kubernetes autoscaling.",
     "What is LoRA fine-tuning? Answer in 3 sentences.",
-    "Compare vLLM and Ray Serve in a short table.",
 ]
 
 lock = threading.Lock()

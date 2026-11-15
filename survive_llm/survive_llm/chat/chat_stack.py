@@ -8,13 +8,10 @@ from constructs import Construct
 
 PROJECT_DIR = pathlib.Path(__file__).parents[2]
 SRC_DIR = PROJECT_DIR / "src"
-# ConfigMap key -> path under /app/src, the same layout as src/ so app.py finds prompt.py and llm.py
 APP_FILES = {
     "app.py": "chat_gradio/app.py",
-    "style.css": "chat_gradio/style.css",
     "llm.py": "llm.py",
     "prompt.py": "prompt.py",
-    "knowledge_base.md": "knowledge_base.md",
 }
 PACKAGES = ("gradio", "openai", "python-dotenv")
 IMAGE = "python:3.12-slim"
@@ -35,7 +32,6 @@ class ChatStack(Stack):
         super().__init__(scope, construct_id, **kwargs)
 
         files = {key: (SRC_DIR / path).read_text(encoding="utf-8") for key, path in APP_FILES.items()}
-        # a change to any app file changes the pod template, so the pod restarts with the new ConfigMap
         files_sha = hashlib.sha256("".join(files.values()).encode()).hexdigest()[:12]
         pip_install = "pip install --no-cache-dir --root-user-action=ignore " + " ".join(
             f"'{pin}'" for pin in _requirement_pins(PACKAGES)
@@ -64,7 +60,6 @@ class ChatStack(Stack):
                             "containers": [{
                                 "name": "chat-ui",
                                 "image": IMAGE,
-                                # .gradio/ (like/dislike feedback) is written to the working directory
                                 "workingDir": "/tmp",
                                 "command": ["sh", "-c", f"{pip_install} && exec python /app/src/chat_gradio/app.py"],
                                 "env": [
@@ -78,7 +73,6 @@ class ChatStack(Stack):
                                     "requests": {"cpu": "250m", "memory": "512Mi"},
                                     "limits": {"cpu": "1", "memory": "1Gi"},
                                 },
-                                # pip install runs before the server comes up, ~1-2 min on a fresh pod
                                 "startupProbe": {
                                     "httpGet": {"path": "/", "port": "http"},
                                     "periodSeconds": 10,
