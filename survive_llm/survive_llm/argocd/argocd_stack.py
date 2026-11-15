@@ -32,24 +32,34 @@ return hs
 """
 
 """Discord webhook template for Argo notifications."""
-DISCORD_TEMPLATE = """
-webhook:
-  discord:
-    method: POST
-    body: |
-      {{"content": "{text}"}}
-"""
+REV = '{{ trunc 7 .app.status.sync.revision }}'
+COMMIT_URL = '{{ trimSuffix ".git" .app.spec.source.repoURL }}/commit/{{ .app.status.sync.revision }}'
+COMMIT_MSG = '{{ (call .repo.GetCommitMetadata .app.status.sync.revision).Message | toJson }}'
+AUTHOR = '{{ regexReplaceAll " *<[^>]*>" (call .repo.GetCommitMetadata .app.status.sync.revision).Author "" | toJson }}'
+DRIFTED = '{{ range .app.status.resources }}{{ if eq .status "OutOfSync" }}{{ .kind }}/{{ .name }} {{ end }}{{ end }}'
+
+
+def discord(title: str, description: str, color: int) -> str:
+    body = (
+        '{"embeds": [{"title": "' + title + '", "url": "' + COMMIT_URL + '", "description": ' + description
+        + ', "color": ' + str(color) + ', "fields": ['
+        '{"name": "App", "value": "{{ .app.metadata.name }}", "inline": true}, '
+        '{"name": "Commit", "value": "' + REV + '", "inline": true}, '
+        '{"name": "Author", "value": ' + AUTHOR + ', "inline": true}, '
+        '{"name": "Path", "value": "{{ .app.spec.source.path }}", "inline": true}]}]}'
+    )
+    return "webhook:\n  discord:\n    method: POST\n    body: |\n      " + body + "\n"
+
+# Discord templaes for Argo notifications, see https://argocd-notifications.readthedocs.io/en/stable/templates.html
 NOTIFICATIONS = {
     "notifiers": {
         "service.webhook.discord": "url: $discord-url\nheaders:\n- name: Content-Type\n  value: application/json\n",
     },
     "templates": {
-        "template.app-synced": DISCORD_TEMPLATE.format(
-            text="[synced] {{.app.metadata.name}} synced to {{.app.status.sync.revision}}"),
-        "template.app-healthy": DISCORD_TEMPLATE.format(
-            text="[healthy] {{.app.metadata.name}} is healthy: {{.app.status.health.message}}"),
-        "template.app-out-of-sync": DISCORD_TEMPLATE.format(
-            text="[out of sync] {{.app.metadata.name}} is out of sync with Git"),
+        "template.app-synced": discord("Synced to " + REV, COMMIT_MSG, 3447003),
+        "template.app-healthy": discord("Healthy at " + REV, COMMIT_MSG, 3066993),
+        "template.app-out-of-sync": discord(
+            "Out of sync with Git", '"Live state differs from Git: ' + DRIFTED + '"', 15105570),
     },
     "triggers": {
         "trigger.on-synced": "- when: app.status.operationState != nil and app.status.operationState.phase in ['Succeeded']\n"
