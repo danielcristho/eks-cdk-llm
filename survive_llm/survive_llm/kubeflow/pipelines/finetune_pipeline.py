@@ -1,8 +1,3 @@
-"""
-Compiles to finetune_pipeline.yaml.
-Data-prep -> Ray Tune LoRA search -> LoRA fine-tune (best config) -> AWQ quantize -> S3.
-"""
-
 from typing import NamedTuple
 
 from kfp import dsl, compiler, kubernetes
@@ -11,12 +6,27 @@ GPU_BASE_IMAGE = "pytorch/pytorch:2.4.0-cuda12.1-cudnn9-runtime"
 
 
 @dsl.component(base_image="python:3.11-slim", packages_to_install=["datasets==2.21.0"])
-def prepare_dataset(dataset_out: dsl.Output[dsl.Dataset], num_examples: int = 200):
-    """Pull a small instruction-tuning subset and write it as JSONL."""
+def prepare_dataset(
+    dataset_out: dsl.Output[dsl.Dataset],
+    test_out: dsl.Output[dsl.Dataset],
+    num_examples: int = 1000,
+    num_test: int = 200,
+):
+    """Split b-mc2/sql-create-context into train and test sets of chat messages, written as JSONL."""
     from datasets import load_dataset
 
-    ds = load_dataset("mlabonne/guanaco-llama2-1k", split=f"train[:{num_examples}]")
-    ds.to_json(dataset_out.path)
+    system = "Write a SQLite query that answers the question, using the tables above it. Reply with the SQL only."
+
+    def to_messages(row):
+        return {"messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": f"{row['context']}\n\n{row['question']}"},
+            {"role": "assistant", "content": row["answer"]},
+        ]}
+
+    ds = load_dataset("b-mc2/sql-create-context", split="train").shuffle(seed=42)
+    ds.select(range(num_test)).map(to_messages, remove_columns=ds.column_names).to_json(test_out.path)
+    ds.select(range(num_test, num_test + num_examples)).map(to_messages, remove_columns=ds.column_names).to_json(dataset_out.path)
 
 
 @dsl.component(
@@ -33,7 +43,7 @@ def tune_hyperparams(
     base_model: str = "Qwen/Qwen2.5-1.5B-Instruct",
     num_trials: int = 6,
     max_epochs: int = 3,
-) -> NamedTuple("BestConfig", [("lora_r", int), ("lora_alpha", int), ("learning_rate", float), ("beats_baseline", bool)]):
+) -> NamedTuple("BestConfig", [("lora_r", int), ("lora_alpha", int), ("learning_rate", float)]):
     """Search LoRA rank, alpha, and learning rate with Ray Tune + ASHA; return the best config."""
     import os
     from collections import namedtuple
@@ -47,10 +57,7 @@ def tune_hyperparams(
     from ray.tune.schedulers import ASHAScheduler
     from ray.tune.search import BasicVariantGenerator
 
-    # pipeline_llm's hand-picked defaults, run as one of the trials so the report shows where they rank
     baseline = {"lora_r": 16, "lora_alpha": 32, "learning_rate": 5e-5}
-
-    # same S3 base-model cache as finetune_lora, so the search skips the Hugging Face download through NAT
     cache_prefix = f"base-model-cache/{base_model.replace('/', '_')}"
     local_dir = "/tmp/base-model"
     s3 = boto3.client("s3")
@@ -90,13 +97,17 @@ def tune_hyperparams(
         tokenizer = AutoTokenizer.from_pretrained(local_dir)
         tokenizer.pad_token = tokenizer.pad_token or tokenizer.eos_token
 
-        def tokenize(batch):
-            out = tokenizer(batch["text"], truncation=True, max_length=512, padding="max_length")
-            out["labels"] = out["input_ids"].copy()
-            return out
+        def tokenize(row, max_len=384):
+            prompt = tokenizer.apply_chat_template(row["messages"][:-1], tokenize=False, add_generation_prompt=True)
+            p = tokenizer(prompt, add_special_tokens=False)["input_ids"]
+            a = tokenizer(row["messages"][-1]["content"] + tokenizer.eos_token, add_special_tokens=False)["input_ids"]
+            ids, labels = (p + a)[:max_len], ([-100] * len(p) + a)[:max_len]
+            pad = max_len - len(ids)
+            return {"input_ids": ids + [tokenizer.pad_token_id] * pad, "attention_mask": [1] * len(ids) + [0] * pad,
+                    "labels": labels + [-100] * pad}
 
-        train_ds = load_dataset("json", data_files=train_path, split="train").map(tokenize, batched=True, remove_columns=["text"])
-        eval_ds = load_dataset("json", data_files=eval_path, split="train").map(tokenize, batched=True, remove_columns=["text"])
+        train_ds = load_dataset("json", data_files=train_path, split="train").map(tokenize, remove_columns=["messages"])
+        eval_ds = load_dataset("json", data_files=eval_path, split="train").map(tokenize, remove_columns=["messages"])
 
         model = AutoModelForCausalLM.from_pretrained(
             local_dir,
@@ -107,7 +118,6 @@ def tune_hyperparams(
             r=config["lora_r"], lora_alpha=config["lora_alpha"], lora_dropout=0.05, task_type="CAUSAL_LM",
         ))
 
-        # one report per epoch is what ASHA compares trials on, and where it stops the losers
         class ReportToTune(TrainerCallback):
             def on_evaluate(self, args, state, control, metrics=None, **kwargs):
                 train.report({"eval_loss": metrics["eval_loss"], "epoch": state.epoch})
@@ -144,10 +154,8 @@ def tune_hyperparams(
             mode="min",
             num_samples=num_trials,
             search_alg=BasicVariantGenerator(points_to_evaluate=[baseline]),
-            # one T4, one trial at a time (also keeps CPU smoke runs from running trials in parallel)
             max_concurrent_trials=1,
             scheduler=ASHAScheduler(max_t=max_epochs, grace_period=1, reduction_factor=2),
-            # a fresh worker process per trial, so each trial's GPU memory is released when it ends
             reuse_actors=False,
         ),
         run_config=train.RunConfig(storage_path="/tmp/ray-results", name="lora-tune"),
@@ -171,10 +179,8 @@ def tune_hyperparams(
     with open(trials_report.path, "w") as f:
         f.write(report)
 
-    BestConfig = namedtuple("BestConfig", ["lora_r", "lora_alpha", "learning_rate", "beats_baseline"])
-    return BestConfig(
-        best.config["lora_r"], best.config["lora_alpha"], best.config["learning_rate"], best.config != baseline,
-    )
+    BestConfig = namedtuple("BestConfig", ["lora_r", "lora_alpha", "learning_rate"])
+    return BestConfig(best.config["lora_r"], best.config["lora_alpha"], best.config["learning_rate"])
 
 
 @dsl.component(
@@ -182,9 +188,6 @@ def tune_hyperparams(
     packages_to_install=[
         "transformers==4.44.2", "peft==0.12.0", "accelerate==0.33.0", "datasets==2.21.0",
         "boto3>=1.28.0",
-        # transformers/peft/accelerate at these versions pin numpy<2, so force numpy up is a
-        # dead end; pin pyarrow down instead, since datasets pulls it unpinned and latest
-        # pyarrow needs a numpy 2.0 ABI the base image's numpy 1.26.4 doesn't have
         "pyarrow<17",
     ],
 )
@@ -208,13 +211,8 @@ def finetune_lora(
     from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer, TrainingArguments
 
     """
-    Base weights get pulled from Hugging Face once and cached in S3 (behind a VPC gateway
-    endpoint, so reads are free, no NAT charge); every retry after that loads from S3 instead
-    of re-downloading over the internet. Debugging sessions retry this step a lot, and repeated
-    multi-GB downloads through NAT were the single biggest cost driver the last time around.
+    Base weights get pulled from Hugging Face once and cached in S3
     """
-    # not "model-cache/" - vllm_stack.py's init container already syncs that whole prefix
-    # for the serving model, and would needlessly pull this raw base-model cache down too
     cache_prefix = f"base-model-cache/{base_model.replace('/', '_')}"
     local_dir = "/tmp/base-model"
     s3 = boto3.client("s3")
@@ -248,13 +246,17 @@ def finetune_lora(
     )
     model = get_peft_model(model, LoraConfig(r=lora_r, lora_alpha=lora_alpha, lora_dropout=0.05, task_type="CAUSAL_LM"))
 
-    def tokenize(batch):
-        out = tokenizer(batch["text"], truncation=True, max_length=512, padding="max_length")
-        out["labels"] = out["input_ids"].copy()  # causal LM: Trainer needs labels to compute loss
-        return out
+    def tokenize(row, max_len=384):
+        prompt = tokenizer.apply_chat_template(row["messages"][:-1], tokenize=False, add_generation_prompt=True)
+        p = tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        a = tokenizer(row["messages"][-1]["content"] + tokenizer.eos_token, add_special_tokens=False)["input_ids"]
+        ids, labels = (p + a)[:max_len], ([-100] * len(p) + a)[:max_len]
+        pad = max_len - len(ids)
+        return {"input_ids": ids + [tokenizer.pad_token_id] * pad, "attention_mask": [1] * len(ids) + [0] * pad,
+                "labels": labels + [-100] * pad}
 
     ds = load_dataset("json", data_files=dataset_in.path, split="train")
-    ds = ds.map(tokenize, batched=True, remove_columns=ds.column_names)
+    ds = ds.map(tokenize, remove_columns=ds.column_names)
 
     Trainer(
         model=model,
@@ -279,20 +281,92 @@ def finetune_lora(
 
 @dsl.component(
     base_image=GPU_BASE_IMAGE,
+    packages_to_install=["transformers==4.44.2", "accelerate==0.33.0", "boto3>=1.28.0"],
+)
+def evaluate_sql(
+    test_in: dsl.Input[dsl.Dataset],
+    model_in: dsl.Input[dsl.Model],
+    eval_report: dsl.Output[dsl.Markdown],
+    bucket_name: str,
+    base_model: str = "Qwen/Qwen2.5-1.5B-Instruct",
+) -> NamedTuple("Scores", [("base_accuracy", float), ("model_accuracy", float), ("beats_base", bool)]):
+    """Exact-match accuracy of the base model and the fine-tuned one on the held-out test set."""
+    import json
+    import os
+    import re
+    from collections import namedtuple
+
+    import boto3
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    cache_prefix = f"base-model-cache/{base_model.replace('/', '_')}"
+    base_dir = "/tmp/base-model"
+    s3 = boto3.client("s3")
+    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket_name, Prefix=f"{cache_prefix}/"):
+        for obj in page.get("Contents", []):
+            dest = os.path.join(base_dir, obj["Key"][len(cache_prefix) + 1:])
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            s3.download_file(bucket_name, obj["Key"], dest)
+
+    with open(test_in.path) as f:
+        rows = [json.loads(line) for line in f]
+    use_gpu = torch.cuda.is_available()
+
+    def normalize(sql):
+        sql = re.sub(r"```(?:sql)?", "", sql)
+        return re.sub(r"\s+", " ", sql).strip().rstrip(";").strip().lower().replace('"', "'")
+
+    def answers(path):
+        tokenizer = AutoTokenizer.from_pretrained(path, padding_side="left")
+        tokenizer.pad_token = tokenizer.pad_token or tokenizer.eos_token
+        model = AutoModelForCausalLM.from_pretrained(
+            path,
+            torch_dtype=torch.float16 if use_gpu else torch.float32,
+            device_map={"": 0} if use_gpu else None,
+        )
+        out = []
+        for i in range(0, len(rows), 16):
+            prompts = [tokenizer.apply_chat_template(r["messages"][:-1], tokenize=False, add_generation_prompt=True)
+                       for r in rows[i:i + 16]]
+            enc = tokenizer(prompts, return_tensors="pt", padding=True).to(model.device)
+            gen = model.generate(**enc, max_new_tokens=128, do_sample=False, pad_token_id=tokenizer.pad_token_id)
+            out += tokenizer.batch_decode(gen[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)
+        del model
+        torch.cuda.empty_cache()
+        return out
+
+    expected = [normalize(r["messages"][-1]["content"]) for r in rows]
+    base, tuned = answers(base_dir), answers(model_in.path)
+    base_acc = sum(normalize(a) == e for a, e in zip(base, expected)) / len(rows)
+    tuned_acc = sum(normalize(a) == e for a, e in zip(tuned, expected)) / len(rows)
+
+    def cell(text):
+        return text.replace("|", "/").replace("\n", " ").strip()
+
+    report = [
+        "| model | exact match |", "|---|---|",
+        f"| base | {base_acc:.1%} |", f"| fine-tuned | {tuned_acc:.1%} |",
+        "", "| question | expected | base | fine-tuned |", "|---|---|---|---|",
+        *(f"| {cell(r['messages'][1]['content'].split(chr(10) * 2)[-1])} | {cell(r['messages'][-1]['content'])} "
+          f"| {cell(b)} | {cell(t)} |" for r, b, t in list(zip(rows, base, tuned))[:5]),
+    ]
+    print("\n".join(report))
+    with open(eval_report.path, "w") as f:
+        f.write("\n".join(report))
+
+    Scores = namedtuple("Scores", ["base_accuracy", "model_accuracy", "beats_base"])
+    return Scores(base_acc, tuned_acc, tuned_acc > base_acc)
+
+
+@dsl.component(
+    base_image=GPU_BASE_IMAGE,
     packages_to_install=["autoawq==0.2.6", "transformers==4.44.2", "boto3>=1.28.0"],
 )
 def quantize_and_upload(model_in: dsl.Input[dsl.Model], bucket_name: str, s3_prefix: str, run_id: str) -> str:
     """AWQ-quantize the merged model, then push it to its own versioned S3 prefix; returns the model's S3 URI."""
     import pathlib
     import subprocess
-
-    """
-    autoawq/transformers pull in a torchvision build incompatible with this image's torch==2.4.0
-    (AttributeError: torch.library has no attribute register_fake), even when torchvision is
-    pinned to a matching version. We have no use for torchvision at all here (text-only model),
-    and transformers gracefully skips its vision imports when the package isn't installed, so
-    just remove it before transformers/awq ever get imported.
-    """
     subprocess.run(["pip", "uninstall", "-y", "-q", "torchvision"], check=False)
 
     import boto3
@@ -307,7 +381,6 @@ def quantize_and_upload(model_in: dsl.Input[dsl.Model], bucket_name: str, s3_pre
     model.save_quantized(str(out_dir))
     tokenizer.save_pretrained(str(out_dir))
 
-    # one prefix per run, so the model being replaced stays in S3 for rollback
     prefix = f"{s3_prefix}/{run_id}"
     s3 = boto3.client("s3")
     for f in out_dir.rglob("*"):
@@ -326,41 +399,44 @@ def _on_gpu_node(task: dsl.PipelineTask) -> dsl.PipelineTask:
 
 @dsl.pipeline(
     name="qwen-lora-tune-finetune",
-    description="Prep data -> Ray Tune LoRA search -> if it beats the baseline: LoRA fine-tune -> AWQ quantize -> S3",
+    description="Text-to-SQL: prep -> Ray Tune LoRA search -> fine-tune -> exact-match eval -> if it beats the base model: AWQ -> S3",
 )
 def finetune_pipeline(
     bucket_name: str,
     base_model: str = "Qwen/Qwen2.5-1.5B-Instruct",
-    num_examples: int = 200,
+    num_examples: int = 1000,
+    num_test: int = 200,
     num_trials: int = 6,
     tune_max_epochs: int = 3,
     s3_prefix: str = "pipeline-output",
 ):
-    prep = prepare_dataset(num_examples=num_examples)
-
+    prep = prepare_dataset(num_examples=num_examples, num_test=num_test)
+    
     search = tune_hyperparams(
         dataset_in=prep.outputs["dataset_out"], bucket_name=bucket_name, base_model=base_model,
         num_trials=num_trials, max_epochs=tune_max_epochs,
     )
     _on_gpu_node(search)
+    
+    train = finetune_lora(
+        dataset_in=prep.outputs["dataset_out"], bucket_name=bucket_name, base_model=base_model,
+        epochs=tune_max_epochs, lora_r=search.outputs["lora_r"], lora_alpha=search.outputs["lora_alpha"],
+        learning_rate=search.outputs["learning_rate"],
+    )
+    _on_gpu_node(train)
 
-    # baseline won: the served model uses the best config, so skip the GPU steps and keep it
-    with dsl.If(search.outputs["beats_baseline"] == True):  # noqa: E712
-        # ASHA lets a trial reach max_t if it keeps winning, so the best config is proven at that length
-        train = finetune_lora(
-            dataset_in=prep.outputs["dataset_out"], bucket_name=bucket_name, base_model=base_model,
-            epochs=tune_max_epochs, lora_r=search.outputs["lora_r"], lora_alpha=search.outputs["lora_alpha"],
-            learning_rate=search.outputs["learning_rate"],
-        )
-        _on_gpu_node(train)
+    scores = evaluate_sql(
+        test_in=prep.outputs["test_out"], model_in=train.outputs["model_out"], bucket_name=bucket_name,
+        base_model=base_model,
+    )
+    _on_gpu_node(scores)
 
+    with dsl.If(scores.outputs["beats_base"] == True):  # noqa: E712
         quant = quantize_and_upload(
             model_in=train.outputs["model_out"], bucket_name=bucket_name, s3_prefix=s3_prefix,
             run_id=dsl.PIPELINE_JOB_ID_PLACEHOLDER,
         )
         _on_gpu_node(quant)
-        # rollout is a Git commit: set modelPrefix in manifests/vllm/values.yaml to pipeline-output/<run-id>
-
 
 if __name__ == "__main__":
     compiler.Compiler().compile(finetune_pipeline, __file__.replace(".py", ".yaml"))
