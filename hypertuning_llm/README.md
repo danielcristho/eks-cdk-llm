@@ -158,11 +158,22 @@ Then one run answers three questions with the same test set: does LoRA beat base
 ```bash
 cd hypertuning_llm
 cp .env.example .env    # account, region, admin user, bucket, GITOPS_REPO_URL, GITOPS_REVISION
-just deploy             # refuses to run with uncommitted changes in the folder
+just deploy
 just kubeconfig
-just compile            # writes hypertuning_llm/kubeflow/pipelines/finetune_pipeline.yaml
-just kfp-ui             # KFP at localhost:8080
+just compile
+just kfp-ui
 ```
+
+What each recipe runs:
+
+| Recipe | Command | What it does |
+|---|---|---|
+| `just deploy` | `git diff --quiet HEAD -- .`, then `cdk deploy --all` | Stops when the folder has uncommitted changes, since Argo CD deploys the vLLM chart from Git. Then deploys the stacks in the order `app.py` sets. |
+| `just kubeconfig` | `aws eks update-kubeconfig --name $CLUSTER_NAME --region $AWS_DEFAULT_REGION` | Adds the cluster to `~/.kube/config`, so `kubectl` talks to it. |
+| `just compile` | `python hypertuning_llm/kubeflow/pipelines/finetune_pipeline.py` | The KFP compiler turns the components into `finetune_pipeline.yaml`, the spec KFP runs. |
+| `just kfp-ui` | `kubectl port-forward -n kubeflow svc/ml-pipeline-ui 8080:80` | Tunnels `localhost:8080` to the KFP UI Service, through the Kubernetes API. |
+| `just vllm-forward` | `kubectl port-forward -n kuberay svc/vllm-serve-svc 8000:8000` | Same tunnel for the vLLM endpoint. |
+| `just eval-sql` | `python tests/eval_sql.py` | Sends the pipeline's 200 test rows to `localhost:8000` and prints the exact-match score. |
 
 In the KFP UI, upload `finetune_pipeline.yaml` and start a run with `bucket_name` set to your bucket. `num_trials` (6) and `tune_max_epochs` (3) control how much GPU time the search gets. The trials table shows up as the `trials_report` artifact of the `tune-hyperparams` step.
 

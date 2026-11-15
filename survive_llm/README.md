@@ -28,13 +28,48 @@ So in this post, we'll test Amazon Application Recovery Controller (ARC) zonal s
 
 ## Running the Test
 
+First, find the AZ to shift away from:
+
 ```bash
-just zones                                 # AZ name -> AZ ID, nodes per zone
-just locust                                # steady load on vllm-serve-svc
-just zonal-shift-start <az-id> 30m         # shift away from one AZ
-just zonal-shift-status                    # applied weights per AZ
-just zonal-shift-cancel <zonal-shift-id>   # end it early
+$ just zones
+# runs:
+# aws ec2 describe-availability-zones --query 'AvailabilityZones[].[ZoneName,ZoneId]' --output text
+# kubectl get nodes -L topology.kubernetes.io/zone,role,workload
 ```
+
+Zonal shift takes an AZ ID (`use1-az1`), not an AZ name (`us-east-1a`). AWS maps names to physical zones per account, so `us-east-1a` in two accounts can be two different data centers, while the ID is the same everywhere. The first command prints the name to ID mapping. The second lists the nodes with their zone label, so we can pick the AZ that holds a GPU worker.
+
+Then put steady load on the Service that zonal shift steers:
+
+```bash
+$ just locust
+# runs: kubectl apply -f manifests/locust-pod.yaml, then a port-forward to the Locust UI on localhost:8089
+```
+
+Locust runs in a pod in the cluster and sends requests to `vllm-serve-svc`, the same way the chat UI does. Load from a laptop through `kubectl port-forward` would pin one pod and skip the Service, so it would not see the shift.
+
+Start the shift:
+
+```bash
+$ just zonal-shift-start use1-az1 30m
+# runs:
+# aws arc-zonal-shift start-zonal-shift --away-from use1-az1 --expires-in 30m \
+#   --resource-identifier <cluster ARN> --comment "survive_llm test"
+```
+
+`--resource-identifier` is the EKS cluster ARN (the recipe gets it with `aws eks describe-cluster`). The cluster is the resource ARC shifts, which works because `eks-stack` turned zonal shift on for it. `--expires-in` makes the shift end by itself, so a forgotten test does not keep an AZ out for days. The response has a `zonalShiftId`.
+
+Watch it, and end it early when the test is done:
+
+```bash
+$ just zonal-shift-status
+# runs: aws arc-zonal-shift get-managed-resource --resource-identifier <cluster ARN>
+
+$ just zonal-shift-cancel <zonal-shift-id>
+# runs: aws arc-zonal-shift cancel-zonal-shift --zonal-shift-id <zonal-shift-id>
+```
+
+`get-managed-resource` lists the active shifts and `appliedWeights`, the share of traffic each AZ gets. During the shift the shifted AZ shows `0`. `cancel-zonal-shift` brings the weights back without waiting for `--expires-in`.
 
 <!-- TODO: errors and latency during the shift, from Locust -->
 
